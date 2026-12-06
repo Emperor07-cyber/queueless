@@ -90,6 +90,17 @@ export interface TicketView {
   }
 }
 
+export interface SessionUser {
+  id: string
+  name: string
+  email: string
+}
+
+export interface SessionState {
+  user: SessionUser | null
+  venues: Array<{ slug: string; name: string }>
+}
+
 export interface ApiError {
   error: { code: string; message: string }
 }

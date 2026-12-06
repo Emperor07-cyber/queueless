@@ -142,12 +142,72 @@ function consoleMarkup(state: VenueState): string {
   </div>`
 }
 
+function signInGate(slug: string, name: string): string {
+  return `<div class="wrap auth-gate">
+    <span class="eyebrow">Staff access</span>
+    <h1>This console needs a sign-in.</h1>
+    <p>Calling tickets, marking no-shows and editing queues only work for the account that manages ${escapeHtml(name)}. Visitors can still join and track a ticket without an account.</p>
+    <div class="auth-actions">
+      <a class="btn btn-primary" href="/signin?next=${encodeURIComponent(`/staff/${slug}`)}">Sign in <span aria-hidden="true">→</span></a>
+      <a class="btn btn-ghost" href="/q/${encodeURIComponent(slug)}">View the venue page</a>
+    </div>
+  </div>`
+}
+
+function noAccessGate(
+  name: string,
+  venues: Array<{ slug: string; name: string }>,
+): string {
+  return `<div class="wrap auth-gate">
+    <span class="eyebrow">Staff access</span>
+    <h1>You don’t manage this location.</h1>
+    <p>${escapeHtml(name)} belongs to another staff account. ${
+      venues.length
+        ? 'Open one of your own locations, or register a new one.'
+        : 'Register a location to open its staff console.'
+    }</p>
+    ${
+      venues.length
+        ? `<ul class="auth-venues">${venues
+            .map(
+              (venue) =>
+                `<li><a href="/staff/${escapeHtml(venue.slug)}">${escapeHtml(venue.name)} <span aria-hidden="true">→</span></a></li>`,
+            )
+            .join('')}</ul>`
+        : ''
+    }
+    <div class="auth-actions">
+      <a class="btn btn-primary" href="/register">Register a location</a>
+      <a class="btn btn-ghost" href="/">Back to venues</a>
+    </div>
+  </div>`
+}
+
 export async function staff(root: HTMLElement, slug: string): Promise<void> {
   root.innerHTML = page('')
   const view = document.createElement('div')
   view.innerHTML =
     '<div class="wrap loading-page"><span class="spinner"></span> Loading console…</div>'
   root.querySelector('main')!.append(view)
+
+  const session = await api
+    .session()
+    .catch(() => ({ user: null, venues: [] as Array<{ slug: string; name: string }> }))
+  if (!session.user) {
+    const publicState = await api.venue(slug).catch(() => null)
+    view.innerHTML = signInGate(slug, publicState?.venue.name ?? slug)
+    document.title = 'Sign in — QueueLess'
+    return
+  }
+  if (!session.venues.some((venue) => venue.slug === slug)) {
+    const publicState = await api.venue(slug).catch(() => null)
+    view.innerHTML = noAccessGate(
+      publicState?.venue.name ?? slug,
+      session.venues,
+    )
+    document.title = 'No access — QueueLess'
+    return
+  }
 
   let latest: VenueState | null = null
   let flashTimer = 0

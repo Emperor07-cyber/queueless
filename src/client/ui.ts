@@ -1,4 +1,5 @@
 import QRCode from 'qrcode'
+import { api } from './api'
 
 export const escapeHtml = (value: unknown): string =>
   String(value ?? '').replace(
@@ -30,6 +31,7 @@ export function siteHeader(): string {
       <a href="/#venues">Venues</a>
       <a href="/register">Register</a>
       <a href="/board/northgate-health">Live board</a>
+      <span class="nav-auth" id="nav-auth"><a href="/signin">Staff sign-in</a></span>
       <a class="nav-cta" href="/staff/northgate-health">Staff console</a>
     </nav>
   </div>
@@ -51,6 +53,24 @@ export function siteFooter(): string {
 
 export function page(content: string): string {
   return `${siteHeader()}<main class="page">${content}</main>${siteFooter()}`
+}
+
+/* The header is static markup, so the signed-in state is painted in after the
+   page renders. Only the staff area depends on it. */
+export async function syncNav(): Promise<void> {
+  const slot = document.querySelector<HTMLElement>('#nav-auth')
+  if (!slot) return
+  try {
+    const session = await api.session()
+    if (!session.user) {
+      slot.innerHTML = '<a href="/signin">Staff sign-in</a>'
+      return
+    }
+    slot.innerHTML = `<span class="nav-user" title="${escapeHtml(session.user.email)}">${escapeHtml(session.user.email)}</span>
+      <button type="button" class="nav-signout" data-signout>Sign out</button>`
+  } catch {
+    slot.innerHTML = '<a href="/signin">Staff sign-in</a>'
+  }
 }
 
 export function waitLabel(minutes: number): string {

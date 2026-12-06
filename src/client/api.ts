@@ -1,5 +1,7 @@
 import type {
   ApiError,
+  SessionState,
+  SessionUser,
   TicketView,
   VenueState,
   VenueSummary,
@@ -26,6 +28,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  session: () => request<SessionState>('/api/session'),
+  signIn: (email: string, password: string) =>
+    request<{ user: SessionUser }>('/api/auth/signin', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  signUp: (name: string, email: string, password: string) =>
+    request<{ user: SessionUser }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify({ name, email, password }),
+    }),
+  signOut: () =>
+    request<{ ok: boolean }>('/api/auth/signout', { method: 'POST' }),
   venues: () =>
     request<{ venues: VenueSummary[] }>('/api/venues').then((r) => r.venues),
   venue: (slug: string) =>

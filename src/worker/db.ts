@@ -1,10 +1,12 @@
 import type {
   ServiceState,
+  SessionUser,
   TicketSummary,
   TicketView,
   VenueState,
   VenueSummary,
 } from '../shared'
+import { hashPassword, randomToken, sha256 } from './auth'
 
 export interface Bindings {
   DB: D1Database
@@ -19,6 +21,7 @@ type VenueRow = {
   address: string
   hours: string
   accent: string
+  owner_id: string | null
 }
 
 type ServiceRow = {
@@ -93,9 +96,30 @@ CREATE TABLE IF NOT EXISTS tickets (
 CREATE INDEX IF NOT EXISTS idx_tickets_service ON tickets (service_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_tickets_venue ON tickets (venue_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_tickets_code ON tickets (code);
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
 `
 
-const VENUES: VenueRow[] = [
+/* Demo staff account: owns the three seeded venues only. Real accounts created
+   through /register own the locations they create. */
+const DEMO_EMAIL = 'staff@queueless.test'
+const DEMO_PASSWORD = 'queueless-demo'
+const SEEDED_VENUES = ['v-northgate', 'v-fable', 'v-district']
+
+const VENUES: Array<Omit<VenueRow, 'owner_id'>> = [
   {
     id: 'v-northgate',
     slug: 'northgate-health',
@@ -286,6 +310,11 @@ async function init(db: D1Database) {
   } catch {
     /* column already present */
   }
+  try {
+    await db.prepare('ALTER TABLE venues ADD COLUMN owner_id TEXT').run()
+  } catch {
+    /* column already present */
+  }
 
   const statements: D1PreparedStatement[] = []
   for (const venue of VENUES) {
@@ -327,6 +356,27 @@ async function init(db: D1Database) {
     )
   }
   await db.batch(statements)
+
+  const accounts = await db
+    .prepare('SELECT COUNT(*) AS count FROM users')
+    .first<{ count: number }>()
+  if (!accounts?.count) {
+    const { hash, salt } = await hashPassword(DEMO_PASSWORD)
+    await db
+      .prepare(
+        `INSERT INTO users (id, email, name, password_hash, password_salt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .bind('u-demo-staff', DEMO_EMAIL, 'Demo staff', hash, salt, Date.now())
+      .run()
+    await db
+      .prepare(
+        `UPDATE venues SET owner_id = 'u-demo-staff'
+         WHERE owner_id IS NULL AND id IN (${SEEDED_VENUES.map(() => '?').join(', ')})`,
+      )
+      .bind(...SEEDED_VENUES)
+      .run()
+  }
 
   const existing = await db
     .prepare('SELECT COUNT(*) AS count FROM tickets')
@@ -375,10 +425,11 @@ const toSummary = (
   current: TicketRow | undefined,
   now: number,
   index: number,
+  showName: boolean,
 ): TicketSummary => ({
   id: ticket.id,
   code: ticket.code,
-  name: ticket.name,
+  name: showName ? ticket.name : null,
   createdAt: ticket.created_at,
   calledAt: ticket.called_at,
   waitingMinutes: Math.max(0, Math.round((now - ticket.created_at) / 60_000)),
@@ -444,9 +495,12 @@ export async function listVenues(db: D1Database): Promise<VenueSummary[]> {
   })
 }
 
+/* Customer names are personal data: the public venue/board views get codes
+   only, while the owning staff account gets names for its console. */
 export async function getVenueState(
   db: D1Database,
   slug: string,
+  showNames = false,
 ): Promise<VenueState | null> {
   const venue = await db
     .prepare('SELECT * FROM venues WHERE slug = ?')
@@ -520,10 +574,10 @@ export async function getVenueState(
       avgMinutes: service.avg_minutes,
       active: service.active === 1,
       current: called
-        ? toSummary(called, service, undefined, now, 0)
+        ? toSummary(called, service, undefined, now, 0, showNames)
         : null,
       waiting: waiting.map((ticket, index) =>
-        toSummary(ticket, service, called, now, index),
+        toSummary(ticket, service, called, now, index, showNames),
       ),
       servedToday: measuredMap.get(service.id)?.served ?? 0,
       estimatedWaitMinutes:
@@ -917,13 +971,14 @@ export async function createVenue(
     avgMinutes: number
     description?: string
   },
+  ownerId: string,
 ): Promise<string> {
   const slug = await uniqueSlug(db, input.name)
   const id = crypto.randomUUID()
   await db
     .prepare(
-      `INSERT INTO venues (id, slug, name, kind, address, hours, accent)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO venues (id, slug, name, kind, address, hours, accent, owner_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -933,6 +988,7 @@ export async function createVenue(
       input.address,
       input.hours,
       ACCENTS[input.kind],
+      ownerId,
     )
     .run()
 
@@ -988,4 +1044,155 @@ export async function createService(
     )
     .run()
   return true
+}
+
+/* Staff accounts and sessions */
+
+const SESSION_DAYS = 30
+
+export async function createUser(
+  db: D1Database,
+  input: { name: string; email: string; password: string },
+): Promise<SessionUser | null> {
+  const email = input.email.trim().toLowerCase()
+  const name = input.name.trim()
+  const { hash, salt } = await hashPassword(input.password)
+  const id = crypto.randomUUID()
+  try {
+    await db
+      .prepare(
+        `INSERT INTO users (id, email, name, password_hash, password_salt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(id, email, name, hash, salt, Date.now())
+      .run()
+  } catch {
+    /* unique email constraint */
+    return null
+  }
+  return { id, name, email }
+}
+
+export async function credentialsFor(
+  db: D1Database,
+  email: string,
+): Promise<{ user: SessionUser; hash: string; salt: string } | null> {
+  const row = await db
+    .prepare(
+      'SELECT id, name, email, password_hash, password_salt FROM users WHERE email = ?',
+    )
+    .bind(email.trim().toLowerCase())
+    .first<{
+      id: string
+      name: string
+      email: string
+      password_hash: string
+      password_salt: string
+    }>()
+  if (!row) return null
+  return {
+    user: { id: row.id, name: row.name, email: row.email },
+    hash: row.password_hash,
+    salt: row.password_salt,
+  }
+}
+
+export async function startSession(
+  db: D1Database,
+  userId: string,
+): Promise<string> {
+  const token = randomToken()
+  const now = Date.now()
+  await db
+    .prepare(
+      'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+    )
+    .bind(
+      await sha256(token),
+      userId,
+      now,
+      now + SESSION_DAYS * 24 * 60 * 60_000,
+    )
+    .run()
+  return token
+}
+
+export async function endSession(
+  db: D1Database,
+  token: string,
+): Promise<void> {
+  await db
+    .prepare('DELETE FROM sessions WHERE token_hash = ?')
+    .bind(await sha256(token))
+    .run()
+}
+
+export async function userForSession(
+  db: D1Database,
+  token: string,
+): Promise<SessionUser | null> {
+  const row = await db
+    .prepare(
+      `SELECT u.id, u.name, u.email FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.expires_at > ?`,
+    )
+    .bind(await sha256(token), Date.now())
+    .first<SessionUser>()
+  return row ?? null
+}
+
+export async function ownedVenues(
+  db: D1Database,
+  userId: string,
+): Promise<Array<{ slug: string; name: string }>> {
+  const rows = await db
+    .prepare('SELECT slug, name FROM venues WHERE owner_id = ? ORDER BY name')
+    .bind(userId)
+    .all<{ slug: string; name: string }>()
+  return rows.results
+}
+
+export async function ownsVenue(
+  db: D1Database,
+  userId: string,
+  slug: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT 1 AS hit FROM venues WHERE slug = ? AND owner_id = ?')
+    .bind(slug, userId)
+    .first<{ hit: number }>()
+  return Boolean(row)
+}
+
+export async function ownsService(
+  db: D1Database,
+  userId: string,
+  serviceId: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS hit FROM services s
+       JOIN venues v ON v.id = s.venue_id
+       WHERE s.id = ? AND v.owner_id = ?`,
+    )
+    .bind(serviceId, userId)
+    .first<{ hit: number }>()
+  return Boolean(row)
+}
+
+export async function ownsTicket(
+  db: D1Database,
+  userId: string,
+  ticketId: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS hit FROM tickets t
+       JOIN venues v ON v.id = t.venue_id
+       WHERE t.id = ? AND v.owner_id = ?`,
+    )
+    .bind(ticketId, userId)
+    .first<{ hit: number }>()
+  return Boolean(row)
 }

@@ -44,7 +44,27 @@ const markUp = `<div class="wrap narrow register-page">
   <p class="demo-note">Creates a real location and queue in this demo database. More queues can be added later from the staff console.</p>
 </div>`
 
-export function register(root: HTMLElement): void {
+function signInGate(): string {
+  return `<div class="wrap narrow auth-gate">
+    <a class="back-link" href="/">← QueueLess</a>
+    <span class="eyebrow">Register</span>
+    <h1>Sign in to register a location.</h1>
+    <p>New locations belong to the account that creates them, so registration needs a staff account. Visitors can still join queues without one.</p>
+    <div class="auth-actions">
+      <a class="btn btn-primary" href="/signin?next=/register">Sign in <span aria-hidden="true">→</span></a>
+      <a class="btn btn-ghost" href="/">Back to venues</a>
+    </div>
+  </div>`
+}
+
+export async function register(root: HTMLElement): Promise<void> {
+  const session = await api.session().catch(() => null)
+  if (!session?.user) {
+    root.innerHTML = page(signInGate())
+    document.title = 'Register your location — QueueLess'
+    return
+  }
+
   root.innerHTML = page(markUp)
   document.title = 'Register your location — QueueLess'
 

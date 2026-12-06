@@ -2,24 +2,43 @@ import { z } from 'zod'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { HTTPException } from 'hono/http-exception'
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
+import type { Context } from 'hono'
+import { verifyPassword } from './auth'
 import {
   callNext,
   callTicket,
   createService,
+  createUser,
   createVenue,
+  credentialsFor,
+  endSession,
   ensureSchema,
   getTicket,
   getVenueState,
   joinQueue,
   listVenues,
+  ownedVenues,
+  ownsService,
+  ownsTicket,
+  ownsVenue,
   setPriority,
   setTicketStatus,
+  startSession,
   updateService,
+  userForSession,
   type Bindings,
 } from './db'
-import type { ApiError } from '../shared'
+import type { ApiError, SessionUser } from '../shared'
 
-const app = new Hono<{ Bindings: Bindings }>()
+type Env = {
+  Bindings: Bindings
+  Variables: { user: SessionUser | null }
+}
+
+const app = new Hono<Env>()
+
+const SESSION_COOKIE = 'ql_session'
 
 const error = (code: string, message: string): ApiError => ({
   error: { code, message },
@@ -38,7 +57,6 @@ app.use('/api/*', async (c, next) => {
   await next()
   c.header('Cache-Control', 'no-store')
 })
-
 
 const joinSchema = z
   .object({
@@ -61,6 +79,27 @@ const venueSchema = z
   .strict()
 
 const prioritySchema = z.object({ priority: z.boolean() }).strict()
+
+const emailSchema = z
+  .string()
+  .trim()
+  .max(160)
+  .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Enter a valid email address.')
+
+const signInSchema = z
+  .object({
+    email: emailSchema,
+    password: z.string().min(8).max(200),
+  })
+  .strict()
+
+const signUpSchema = z
+  .object({
+    name: z.string().trim().min(2).max(60),
+    email: emailSchema,
+    password: z.string().min(8).max(200),
+  })
+  .strict()
 
 const statusSchema = z
   .object({ status: z.enum(['done', 'skipped', 'cancelled']) })
@@ -93,6 +132,17 @@ async function parsed<T extends z.ZodType>(
   }
 }
 
+async function issueSession(c: Context<Env>, userId: string): Promise<void> {
+  const token = await startSession(c.env.DB, userId)
+  setCookie(c, SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'Lax',
+    path: '/',
+    maxAge: 30 * 24 * 60 * 60,
+    secure: new URL(c.req.url).protocol === 'https:',
+  })
+}
+
 app.get('/api/health', (c) => c.json({ ok: true }))
 
 app.use('/api/*', async (c, next) => {
@@ -100,11 +150,91 @@ app.use('/api/*', async (c, next) => {
   await next()
 })
 
+app.use('/api/*', async (c, next) => {
+  // Cookies travel with cross-site requests, so reject state changes that a
+  // browser reports as coming from another origin.
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+    const origin = c.req.header('origin')
+    if (origin && origin !== new URL(c.req.url).origin)
+      return c.json(
+        error('bad_origin', 'Cross-origin request rejected.'),
+        403,
+      )
+  }
+  const token = getCookie(c, SESSION_COOKIE)
+  c.set(
+    'user',
+    token && c.env?.DB ? await userForSession(c.env.DB, token) : null,
+  )
+  await next()
+})
+
+app.get('/api/session', async (c) => {
+  const user = c.get('user')
+  return c.json({
+    user,
+    venues: user ? await ownedVenues(c.env.DB, user.id) : [],
+  })
+})
+
+app.post('/api/auth/signup', async (c) => {
+  const input = await parsed(c.req.raw, signUpSchema)
+  if (!input)
+    return c.json(
+      error(
+        'invalid_input',
+        'Enter a name, a valid email and a password of at least 8 characters.',
+      ),
+      400,
+    )
+  const user = await createUser(c.env.DB, input)
+  if (!user)
+    return c.json(
+      error('email_taken', 'An account with that email already exists.'),
+      409,
+    )
+  await issueSession(c, user.id)
+  return c.json({ user }, 201)
+})
+
+app.post('/api/auth/signin', async (c) => {
+  const input = await parsed(c.req.raw, signInSchema)
+  if (!input)
+    return c.json(
+      error('invalid_input', 'Enter your email and password.'),
+      400,
+    )
+  const record = await credentialsFor(c.env.DB, input.email)
+  const valid =
+    record &&
+    (await verifyPassword(input.password, record.salt, record.hash))
+  if (!record || !valid)
+    return c.json(
+      error('invalid_credentials', 'Email or password is incorrect.'),
+      401,
+    )
+  await issueSession(c, record.user.id)
+  return c.json({ user: record.user })
+})
+
+app.post('/api/auth/signout', async (c) => {
+  const token = getCookie(c, SESSION_COOKIE)
+  if (token) await endSession(c.env.DB, token)
+  deleteCookie(c, SESSION_COOKIE, { path: '/' })
+  return c.json({ ok: true })
+})
+
 app.get('/api/venues', async (c) => {
   return c.json({ venues: await listVenues(c.env.DB) })
 })
 
 app.post('/api/venues', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(
+      error('unauthorized', 'Sign in to register a location.'),
+      401,
+    )
   const input = await parsed(c.req.raw, venueSchema)
   if (!input)
     return c.json(
@@ -114,12 +244,17 @@ app.post('/api/venues', async (c) => {
       ),
       400,
     )
-  const slug = await createVenue(c.env.DB, input)
+  const slug = await createVenue(c.env.DB, input, user.id)
   return c.json({ slug }, 201)
 })
 
 app.get('/api/venues/:slug', async (c) => {
-  const state = await getVenueState(c.env.DB, c.req.param('slug'))
+  const slug = c.req.param('slug')
+  const user = c.get('user')
+  const showNames = Boolean(
+    user && (await ownsVenue(c.env.DB, user.id, slug)),
+  )
+  const state = await getVenueState(c.env.DB, slug, showNames)
   if (!state) return c.json(error('not_found', 'Venue not found.'), 404)
   return c.json(state)
 })
@@ -150,6 +285,14 @@ app.post('/api/venues/:slug/tickets', async (c) => {
 })
 
 app.post('/api/venues/:slug/services', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(error('unauthorized', 'Sign in to add a queue.'), 401)
+  if (!(await ownsVenue(c.env.DB, user.id, c.req.param('slug'))))
+    return c.json(
+      error('forbidden', 'You do not manage this location.'),
+      403,
+    )
   const input = await parsed(c.req.raw, serviceSchema)
   if (!input)
     return c.json(
@@ -158,7 +301,7 @@ app.post('/api/venues/:slug/services', async (c) => {
     )
   const created = await createService(c.env.DB, c.req.param('slug'), input)
   if (!created) return c.json(error('not_found', 'Venue not found.'), 404)
-  const state = await getVenueState(c.env.DB, c.req.param('slug'))
+  const state = await getVenueState(c.env.DB, c.req.param('slug'), true)
   return c.json(state, 201)
 })
 
@@ -169,6 +312,14 @@ app.get('/api/tickets/:code', async (c) => {
 })
 
 app.post('/api/services/:id/next', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(
+      error('unauthorized', 'Sign in to call the next ticket.'),
+      401,
+    )
+  if (!(await ownsService(c.env.DB, user.id, c.req.param('id'))))
+    return c.json(error('forbidden', 'You do not manage this queue.'), 403)
   const result = await callNext(c.env.DB, c.req.param('id'))
   if (!result)
     return c.json(error('not_found', 'That queue does not exist.'), 404)
@@ -176,12 +327,22 @@ app.post('/api/services/:id/next', async (c) => {
 })
 
 app.post('/api/tickets/:id/call', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(error('unauthorized', 'Sign in to call a ticket.'), 401)
+  if (!(await ownsTicket(c.env.DB, user.id, c.req.param('id'))))
+    return c.json(error('forbidden', 'You do not manage this queue.'), 403)
   const result = await callTicket(c.env.DB, c.req.param('id'))
   if (!result) return c.json(error('not_found', 'Ticket not found.'), 404)
   return c.json(result)
 })
 
 app.post('/api/tickets/:id/priority', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(error('unauthorized', 'Sign in to change a ticket.'), 401)
+  if (!(await ownsTicket(c.env.DB, user.id, c.req.param('id'))))
+    return c.json(error('forbidden', 'You do not manage this queue.'), 403)
   const input = await parsed(c.req.raw, prioritySchema)
   if (!input)
     return c.json(error('invalid_input', 'Send `priority: true` or `false`.'), 400)
@@ -195,6 +356,11 @@ app.post('/api/tickets/:id/priority', async (c) => {
 })
 
 app.post('/api/tickets/:id/status', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(error('unauthorized', 'Sign in to update a ticket.'), 401)
+  if (!(await ownsTicket(c.env.DB, user.id, c.req.param('id'))))
+    return c.json(error('forbidden', 'You do not manage this queue.'), 403)
   const input = await parsed(c.req.raw, statusSchema)
   if (!input)
     return c.json(error('invalid_input', 'Unknown ticket status.'), 400)
@@ -208,6 +374,11 @@ app.post('/api/tickets/:id/status', async (c) => {
 })
 
 app.patch('/api/services/:id', async (c) => {
+  const user = c.get('user')
+  if (!user)
+    return c.json(error('unauthorized', 'Sign in to edit a queue.'), 401)
+  if (!(await ownsService(c.env.DB, user.id, c.req.param('id'))))
+    return c.json(error('forbidden', 'You do not manage this queue.'), 403)
   const input = await parsed(c.req.raw, patchSchema)
   if (!input)
     return c.json(
