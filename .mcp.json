@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kroma": {
+      "command": "node",
+      "args": ["./scripts/kroma-mcp.mjs"]
+    }
+  }
+}
