@@ -18,6 +18,9 @@ bun test
 The development server runs the real Worker in workerd with a local D1 database,
 created and seeded on the first request. Open the URL it prints.
 
+`bun test` covers password hashing and the `401` / `403` ownership guards by
+driving the Worker's HTTP layer with a stubbed D1.
+
 ## Pages
 
 | Path             | What it does                                                     |
@@ -111,6 +114,11 @@ demo venues:
 | --- | --- |
 | `staff@queueless.test` | `queueless-demo` |
 
+The sign-in page prints those credentials only when the Vite dev server is
+running (`import.meta.env.DEV`); a production build renders no credential block
+and the built bundle contains neither string. The account itself is still seeded
+into the database, so delete it in any real environment.
+
 Open `/signin`, sign in, then use the staff console at `/staff/northgate-health`.
 Anonymous visits to a console or `/register` show a sign-in gate, and anonymous
 API mutations answer `401`. A second account can be created from the same page;
@@ -128,8 +136,10 @@ npx wrangler d1 execute queueless --local \
 ### Auth limits
 
 - There is no email verification, password reset or two-factor flow yet.
-- Sign-in is throttled only by the cost of PBKDF2; add per-account rate limiting
-  before exposing this publicly.
+- Sign-in allows 5 failed attempts per email and 20 per IP in a 15-minute
+  window (`signin_attempts`, so it survives restarts). Further attempts answer
+  `429` with `Retry-After`, and a successful sign-in clears the counters for
+  that email and IP.
 - Staff accounts are not linked to an external identity provider, and the
   `owner_id` model supports one owner per venue (no roles or teammates).
 

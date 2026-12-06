@@ -6,6 +6,16 @@ function safeNext(): string {
   return next && next.startsWith('/') && !next.startsWith('//') ? next : ''
 }
 
+/* Seeded demo credentials are only advertised by the local dev server; a
+   production build must not print a working login on the page. */
+const demoCredentials = import.meta.env.DEV
+  ? `<div class="auth-demo">
+    <strong>Demo staff account</strong>
+    <p><span class="mono">staff@queueless.test</span> · <span class="mono">queueless-demo</span></p>
+    <p>Owns the three seeded demo venues only. Delete it before using real customer names.</p>
+  </div>`
+  : ''
+
 const formMarkup = `<div class="wrap narrow auth-page">
   <a class="back-link" href="/">← QueueLess</a>
   <span class="eyebrow">Staff access</span>
@@ -45,11 +55,7 @@ const formMarkup = `<div class="wrap narrow auth-page">
     </form>
   </div>
 
-  <div class="auth-demo">
-    <strong>Demo staff account</strong>
-    <p><span class="mono">staff@queueless.test</span> · <span class="mono">queueless-demo</span></p>
-    <p>Owns the three seeded demo venues only. Delete it before using real customer names.</p>
-  </div>
+  ${demoCredentials}
 </div>`
 
 function signedInMarkup(name: string, email: string, venues: Array<{ slug: string; name: string }>): string {

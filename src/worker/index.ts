@@ -8,6 +8,7 @@ import { verifyPassword } from './auth'
 import {
   callNext,
   callTicket,
+  clearSignInFailures,
   createService,
   createUser,
   createVenue,
@@ -22,8 +23,10 @@ import {
   ownsService,
   ownsTicket,
   ownsVenue,
+  recordSignInFailure,
   setPriority,
   setTicketStatus,
+  signInRetryAfter,
   startSession,
   updateService,
   userForSession,
@@ -132,6 +135,11 @@ async function parsed<T extends z.ZodType>(
   }
 }
 
+function clientIp(c: Context<Env>): string {
+  const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim()
+  return c.req.header('cf-connecting-ip') ?? forwarded ?? 'local'
+}
+
 async function issueSession(c: Context<Env>, userId: string): Promise<void> {
   const token = await startSession(c.env.DB, userId)
   setCookie(c, SESSION_COOKIE, token, {
@@ -204,15 +212,34 @@ app.post('/api/auth/signin', async (c) => {
       error('invalid_input', 'Enter your email and password.'),
       400,
     )
+
+  const ip = clientIp(c)
+  const retryAfter = await signInRetryAfter(c.env.DB, input.email, ip)
+  if (retryAfter > 0) {
+    c.header('Retry-After', String(retryAfter))
+    const minutes = Math.max(1, Math.ceil(retryAfter / 60))
+    return c.json(
+      error(
+        'rate_limited',
+        `Too many sign-in attempts. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`,
+      ),
+      429,
+    )
+  }
+
   const record = await credentialsFor(c.env.DB, input.email)
   const valid =
     record &&
     (await verifyPassword(input.password, record.salt, record.hash))
-  if (!record || !valid)
+  if (!record || !valid) {
+    await recordSignInFailure(c.env.DB, input.email, ip)
     return c.json(
       error('invalid_credentials', 'Email or password is incorrect.'),
       401,
     )
+  }
+
+  await clearSignInFailures(c.env.DB, input.email, ip)
   await issueSession(c, record.user.id)
   return c.json({ user: record.user })
 })

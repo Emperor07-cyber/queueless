@@ -14,8 +14,11 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+/* Salts and tokens use the URL-safe base64 alphabet; normalize before decode. */
 function fromBase64(value: string): Uint8Array {
-  const binary = atob(value)
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+  const binary = atob(padded)
   const bytes = new Uint8Array(binary.length)
   for (let index = 0; index < binary.length; index += 1)
     bytes[index] = binary.charCodeAt(index)

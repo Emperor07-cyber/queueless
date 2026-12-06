@@ -111,6 +111,12 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS signin_attempts (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  first_at INTEGER NOT NULL,
+  last_at INTEGER NOT NULL
+);
 `
 
 /* Demo staff account: owns the three seeded venues only. Real accounts created
@@ -1140,6 +1146,78 @@ export async function userForSession(
     .bind(await sha256(token), Date.now())
     .first<SessionUser>()
   return row ?? null
+}
+
+/* Sign-in throttling in a 15-minute window, stored in D1 so the limit survives
+   Worker restarts and isolates. Email is tight; IP is looser so one shared
+   office NAT (or local development, where every request looks loopback) is not
+   locked out by a few bad passwords. */
+const SIGNIN_WINDOW_MS = 15 * 60_000
+const SIGNIN_MAX_EMAIL = 5
+const SIGNIN_MAX_IP = 20
+
+const attemptKeys = (email: string, ip: string) => [
+  `email:${email.trim().toLowerCase()}`,
+  `ip:${ip}`,
+]
+
+export async function signInRetryAfter(
+  db: D1Database,
+  email: string,
+  ip: string,
+): Promise<number> {
+  const [emailKey, ipKey] = attemptKeys(email, ip)
+  const rows = await db
+    .prepare(
+      'SELECT key, count, first_at FROM signin_attempts WHERE key IN (?, ?)',
+    )
+    .bind(emailKey, ipKey)
+    .all<{ key: string; count: number; first_at: number }>()
+  const now = Date.now()
+  let retry = 0
+  for (const row of rows.results) {
+    const limit = row.key.startsWith('ip:') ? SIGNIN_MAX_IP : SIGNIN_MAX_EMAIL
+    if (row.count >= limit && row.first_at + SIGNIN_WINDOW_MS > now)
+      retry = Math.max(
+        retry,
+        Math.ceil((row.first_at + SIGNIN_WINDOW_MS - now) / 1000),
+      )
+  }
+  return retry
+}
+
+export async function recordSignInFailure(
+  db: D1Database,
+  email: string,
+  ip: string,
+): Promise<void> {
+  const now = Date.now()
+  const cutoff = now - SIGNIN_WINDOW_MS
+  for (const key of attemptKeys(email, ip)) {
+    await db
+      .prepare(
+        `INSERT INTO signin_attempts (key, count, first_at, last_at)
+         VALUES (?, 1, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           count = CASE WHEN first_at <= ? THEN 1 ELSE count + 1 END,
+           first_at = CASE WHEN first_at <= ? THEN ? ELSE first_at END,
+           last_at = ?`,
+      )
+      .bind(key, now, now, cutoff, cutoff, now, now)
+      .run()
+  }
+}
+
+export async function clearSignInFailures(
+  db: D1Database,
+  email: string,
+  ip: string,
+): Promise<void> {
+  const [emailKey, ipKey] = attemptKeys(email, ip)
+  await db
+    .prepare('DELETE FROM signin_attempts WHERE key IN (?, ?)')
+    .bind(emailKey, ipKey)
+    .run()
 }
 
 export async function ownedVenues(
