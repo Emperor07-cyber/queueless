@@ -8,7 +8,7 @@ import { verifyPassword } from './auth'
 import {
   callNext,
   callTicket,
-  clearSignInFailures,
+  clearAttempts,
   createService,
   createUser,
   createVenue,
@@ -23,10 +23,10 @@ import {
   ownsService,
   ownsTicket,
   ownsVenue,
-  recordSignInFailure,
+  recordAttempt,
   setPriority,
   setTicketStatus,
-  signInRetryAfter,
+  retryAfter,
   startSession,
   updateService,
   userForSession,
@@ -195,7 +195,25 @@ app.post('/api/auth/signup', async (c) => {
       ),
       400,
     )
+
+  const ip = clientIp(c)
+  const retry = await retryAfter(c.env.DB, 'signup', input.email, ip)
+  if (retry > 0) {
+    c.header('Retry-After', String(retry))
+    const minutes = Math.max(1, Math.ceil(retry / 60))
+    return c.json(
+      error(
+        'rate_limited',
+        `Too many sign-up attempts. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`,
+      ),
+      429,
+    )
+  }
+
   const user = await createUser(c.env.DB, input)
+  // A successful sign-up counts too: otherwise an attacker could create
+  // unlimited accounts simply by never failing.
+  await recordAttempt(c.env.DB, 'signup', input.email, ip)
   if (!user)
     return c.json(
       error('email_taken', 'An account with that email already exists.'),
@@ -214,10 +232,10 @@ app.post('/api/auth/signin', async (c) => {
     )
 
   const ip = clientIp(c)
-  const retryAfter = await signInRetryAfter(c.env.DB, input.email, ip)
-  if (retryAfter > 0) {
-    c.header('Retry-After', String(retryAfter))
-    const minutes = Math.max(1, Math.ceil(retryAfter / 60))
+  const retry = await retryAfter(c.env.DB, 'signin', input.email, ip)
+  if (retry > 0) {
+    c.header('Retry-After', String(retry))
+    const minutes = Math.max(1, Math.ceil(retry / 60))
     return c.json(
       error(
         'rate_limited',
@@ -232,14 +250,14 @@ app.post('/api/auth/signin', async (c) => {
     record &&
     (await verifyPassword(input.password, record.salt, record.hash))
   if (!record || !valid) {
-    await recordSignInFailure(c.env.DB, input.email, ip)
+    await recordAttempt(c.env.DB, 'signin', input.email, ip)
     return c.json(
       error('invalid_credentials', 'Email or password is incorrect.'),
       401,
     )
   }
 
-  await clearSignInFailures(c.env.DB, input.email, ip)
+  await clearAttempts(c.env.DB, 'signin', input.email, ip)
   await issueSession(c, record.user.id)
   return c.json({ user: record.user })
 })

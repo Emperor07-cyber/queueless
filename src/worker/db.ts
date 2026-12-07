@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
-CREATE TABLE IF NOT EXISTS signin_attempts (
+CREATE TABLE IF NOT EXISTS auth_attempts (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,
   first_at INTEGER NOT NULL,
@@ -324,6 +324,9 @@ async function init(db: D1Database) {
   } catch {
     /* column already present */
   }
+  // The attempt table was renamed to cover sign-up too; the old rows are
+  // short-lived by design, so dropping the previous table loses nothing.
+  await db.prepare('DROP TABLE IF EXISTS signin_attempts').run()
 
   const statements: D1PreparedStatement[] = []
   for (const venue of VENUES) {
@@ -1151,68 +1154,80 @@ export async function userForSession(
   return row ?? null
 }
 
-/* Sign-in throttling in a 15-minute window, stored in D1 so the limit survives
-   Worker restarts and isolates. Email is tight; IP is looser so one shared
-   office NAT (or local development, where every request looks loopback) is not
-   locked out by a few bad passwords. */
-const SIGNIN_WINDOW_MS = 15 * 60_000
-const SIGNIN_MAX_EMAIL = 5
-const SIGNIN_MAX_IP = 20
+/* Auth throttling, stored in D1 so limits survive restarts and isolates.
+   Sign-in is tight per email so a shared office NAT (or local development,
+   where every request looks loopback) is not locked out by a few bad
+   passwords. Sign-up is tighter per IP because every success creates a row.
+   Expired keys are pruned per scope whenever an attempt is recorded. */
+type AttemptScope = 'signin' | 'signup'
 
-const attemptKeys = (email: string, ip: string) => [
-  `email:${email.trim().toLowerCase()}`,
-  `ip:${ip}`,
+const ATTEMPT_POLICIES: Record<
+  AttemptScope,
+  { windowMs: number; emailLimit: number; ipLimit: number }
+> = {
+  signin: { windowMs: 15 * 60_000, emailLimit: 5, ipLimit: 20 },
+  signup: { windowMs: 60 * 60_000, emailLimit: 3, ipLimit: 5 },
+}
+
+const attemptKeys = (scope: AttemptScope, email: string, ip: string) => [
+  `${scope}:email:${email.trim().toLowerCase()}`,
+  `${scope}:ip:${ip}`,
 ]
 
-export async function signInRetryAfter(
+export async function retryAfter(
   db: D1Database,
+  scope: AttemptScope,
   email: string,
   ip: string,
 ): Promise<number> {
-  const [emailKey, ipKey] = attemptKeys(email, ip)
+  const policy = ATTEMPT_POLICIES[scope]
+  const [emailKey, ipKey] = attemptKeys(scope, email, ip)
   const rows = await db
     .prepare(
-      'SELECT key, count, first_at FROM signin_attempts WHERE key IN (?, ?)',
+      'SELECT key, count, first_at FROM auth_attempts WHERE key IN (?, ?)',
     )
     .bind(emailKey, ipKey)
     .all<{ key: string; count: number; first_at: number }>()
   const now = Date.now()
   let retry = 0
   for (const row of rows.results) {
-    const limit = row.key.startsWith('ip:') ? SIGNIN_MAX_IP : SIGNIN_MAX_EMAIL
-    if (row.count >= limit && row.first_at + SIGNIN_WINDOW_MS > now)
+    const limit = row.key === ipKey ? policy.ipLimit : policy.emailLimit
+    if (row.count >= limit && row.first_at + policy.windowMs > now)
       retry = Math.max(
         retry,
-        Math.ceil((row.first_at + SIGNIN_WINDOW_MS - now) / 1000),
+        Math.ceil((row.first_at + policy.windowMs - now) / 1000),
       )
   }
   return retry
 }
 
-/* Expired keys can never block a sign-in again, so drop them instead of
-   letting the table grow with every address that ever guessed a password. */
-export async function pruneSignInAttempts(
+/* Expired keys can never block anything again, so drop them instead of letting
+   the table grow with every address that ever guessed or signed up. */
+export async function pruneAttempts(
   db: D1Database,
+  scope: AttemptScope,
   before: number,
 ): Promise<void> {
   await db
-    .prepare('DELETE FROM signin_attempts WHERE last_at < ?')
-    .bind(before)
+    .prepare('DELETE FROM auth_attempts WHERE key LIKE ? AND last_at < ?')
+    .bind(`${scope}:%`, before)
     .run()
 }
 
-export async function recordSignInFailure(
+export async function recordAttempt(
   db: D1Database,
+  scope: AttemptScope,
   email: string,
   ip: string,
 ): Promise<void> {
+  const policy = ATTEMPT_POLICIES[scope]
   const now = Date.now()
-  const cutoff = now - SIGNIN_WINDOW_MS
-  await pruneSignInAttempts(db, cutoff)
-  for (const key of attemptKeys(email, ip)) {
+  const cutoff = now - policy.windowMs
+  await pruneAttempts(db, scope, cutoff)
+  for (const key of attemptKeys(scope, email, ip)) {
     await db
       .prepare(
-        `INSERT INTO signin_attempts (key, count, first_at, last_at)
+        `INSERT INTO auth_attempts (key, count, first_at, last_at)
          VALUES (?, 1, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            count = CASE WHEN first_at <= ? THEN 1 ELSE count + 1 END,
@@ -1224,14 +1239,15 @@ export async function recordSignInFailure(
   }
 }
 
-export async function clearSignInFailures(
+export async function clearAttempts(
   db: D1Database,
+  scope: AttemptScope,
   email: string,
   ip: string,
 ): Promise<void> {
-  const [emailKey, ipKey] = attemptKeys(email, ip)
+  const [emailKey, ipKey] = attemptKeys(scope, email, ip)
   await db
-    .prepare('DELETE FROM signin_attempts WHERE key IN (?, ?)')
+    .prepare('DELETE FROM auth_attempts WHERE key IN (?, ?)')
     .bind(emailKey, ipKey)
     .run()
 }

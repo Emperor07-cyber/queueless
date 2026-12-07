@@ -18,9 +18,10 @@ bun test
 The development server runs the real Worker in workerd with a local D1 database,
 created and seeded on the first request. Open the URL it prints.
 
-`bun test` covers password hashing, the `401` / `403` ownership guards and the
-sign-in throttle (limit, `429` + `Retry-After`, reset on success, stale-row
-pruning) by driving the Worker's HTTP layer with a stubbed or in-memory D1.
+`bun test` covers password hashing, the `401` / `403` ownership guards, and the
+sign-in and sign-up throttles (limits, `429` + `Retry-After`, reset on sign-in
+success, stale-row pruning) by driving the Worker's HTTP layer with a stubbed or
+in-memory D1.
 
 ## Pages
 
@@ -138,10 +139,13 @@ npx wrangler d1 execute queueless --local \
 
 - There is no email verification, password reset or two-factor flow yet.
 - Sign-in allows 5 failed attempts per email and 20 per IP in a 15-minute
-  window (`signin_attempts`, so it survives restarts). Further attempts answer
-  `429` with `Retry-After`, and a successful sign-in clears the counters for
-  that email and IP. Expired rows are pruned on every recorded failure, so the
-  table stays bounded by recent attempts.
+  window. Further attempts answer `429` with `Retry-After`, and a successful
+  sign-in clears the counters for that email and IP.
+- Sign-up allows 3 attempts per email and 5 per IP per hour. Successful
+  sign-ups count toward the limit, so one address cannot create accounts in
+  bulk, and no counter is cleared on success.
+- Both limits live in `auth_attempts` (so they survive restarts). Expired rows
+  are pruned per scope on every recorded attempt, so the table stays bounded.
 - Staff accounts are not linked to an external identity provider, and the
   `owner_id` model supports one owner per venue (no roles or teammates).
 
