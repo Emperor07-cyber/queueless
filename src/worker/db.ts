@@ -287,16 +287,19 @@ const startOfDay = () => {
   return date.getTime()
 }
 
-let ready: Promise<void> | null = null
+/* Keyed by database so several databases (tests, or a fresh binding after a
+   redeploy) each initialize once instead of sharing a module-level promise. */
+const ready = new WeakMap<D1Database, Promise<void>>()
 
 export function ensureSchema(db: D1Database): Promise<void> {
-  if (!ready) {
-    ready = init(db).catch((error) => {
-      ready = null
-      throw error
-    })
-  }
-  return ready
+  const existing = ready.get(db)
+  if (existing) return existing
+  const pending = init(db).catch((error) => {
+    ready.delete(db)
+    throw error
+  })
+  ready.set(db, pending)
+  return pending
 }
 
 async function init(db: D1Database) {
@@ -1186,6 +1189,18 @@ export async function signInRetryAfter(
   return retry
 }
 
+/* Expired keys can never block a sign-in again, so drop them instead of
+   letting the table grow with every address that ever guessed a password. */
+export async function pruneSignInAttempts(
+  db: D1Database,
+  before: number,
+): Promise<void> {
+  await db
+    .prepare('DELETE FROM signin_attempts WHERE last_at < ?')
+    .bind(before)
+    .run()
+}
+
 export async function recordSignInFailure(
   db: D1Database,
   email: string,
@@ -1193,6 +1208,7 @@ export async function recordSignInFailure(
 ): Promise<void> {
   const now = Date.now()
   const cutoff = now - SIGNIN_WINDOW_MS
+  await pruneSignInAttempts(db, cutoff)
   for (const key of attemptKeys(email, ip)) {
     await db
       .prepare(
